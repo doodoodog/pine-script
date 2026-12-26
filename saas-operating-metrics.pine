@@ -1,0 +1,290 @@
+//@version=6
+indicator("SaaS 營運指標：ARR / GRR / NRR / cRPO / 模組採用率 / Billings", shorttitle = "SaaS Metrics", overlay = false, format = format.volume)
+
+// ============================================================================
+// 說明
+// ----------------------------------------------------------------------------
+// 自動：Billings（估算）= 單季營收 + 遞延收入（流動 + 非流動）較上季的增減
+// 手動：ARR、GRR、NRR、cRPO、模組採用率、Billings（公司公布）
+//       TradingView 的 request.financial() 沒有這些欄位，請從財報新聞稿或 10-Q / 10-K 抄入
+// 估算值與公司公布值分開顯示，不會互相取代
+// ============================================================================
+
+// ============================================================================
+// 輸入參數
+// ============================================================================
+VIEW_AMT = "金額：ARR / cRPO / Billings"
+VIEW_PCT = "百分比：GRR / NRR / 模組採用率"
+
+grpData  = "手動輸入（每季一行）"
+rawText  = input.text_area("# 代號, 公布日, ARR, GRR, NRR, cRPO, 模組採用率, Billings", "季度資料", group = grpData,
+     tooltip = "每季一行，固定 8 欄，用逗號分隔（也可以從試算表直接貼上）：\n代號, 公布日, ARR, GRR, NRR, cRPO, 模組採用率, Billings\n\n格式示範（數字為虛構）：\nXXXX, 2025-03-04, 1000, 97, 112, 800, 60, -\n\n• 公司沒公布的欄位填 -\n• 數字不要加千分位逗號\n• 百分比填 97 或 97%，不要填 0.97\n• 公布日填財報發布日 YYYY-MM-DD，資料從隔天起才顯示，避免偷看未來\n• 只會讀取與目前圖表代號相同的行，可同時存放多家公司\n• # 開頭的行會略過")
+amtUnit  = input.string("百萬", "金額單位", options = ["百萬", "億", "十億"], group = grpData, tooltip = "ARR、cRPO、Billings 輸入時使用的單位。幣別請與圖表商品的幣別相同")
+modLabel = input.string("5 個以上", "模組採用率門檻", group = grpData, tooltip = "各公司定義不同，例如「使用 5 個以上模組的客戶比例」。這裡只影響表格文字，請填你抄入的那個定義，各季保持一致")
+
+grpDisp   = "顯示設定"
+viewMode  = input.string(VIEW_AMT, "圖表顯示", options = [VIEW_AMT, VIEW_PCT], group = grpDisp, tooltip = "金額與百分比尺度不同，一次畫一組。想同時看，請把指標加入圖表兩次")
+showEst   = input.bool(true, "顯示 Billings 估算線", group = grpDisp)
+showTable = input.bool(true, "顯示數據表格", group = grpDisp, tooltip = "表格固定列出全部指標，不受「圖表顯示」影響")
+
+// ============================================================================
+// 常數
+// ============================================================================
+int   DAY_MS  = 86400000
+int   MIN_GAP = 25 * DAY_MS     // 同一季的各欄位應在此天數內到齊
+int   MAX_GAP = 150 * DAY_MS    // 超過此天數視為中間缺了一季
+float unitMul = amtUnit == "億" ? 1e8 : amtUnit == "十億" ? 1e9 : 1e6
+
+// 手動資料矩陣的欄位編號
+int C_TIME = 0
+int C_ARR  = 1
+int C_GRR  = 2
+int C_NRR  = 3
+int C_CRPO = 4
+int C_MOD  = 5
+int C_BILL = 6
+
+// ============================================================================
+// 函式
+// ============================================================================
+// 解析一個數字欄位，回傳 [數值, 格式是否正確]；「-」或空白代表公司未公布
+parseNum(string cellText, float maxVal) =>
+    string s   = str.trim(str.replace_all(cellText, "%", ""))
+    bool blank = s == "" or s == "-"
+    float v    = blank ? na : str.tonumber(s)
+    bool ok    = blank or (not na(v) and v >= 0 and v <= maxVal)
+    [v, ok]
+
+// 解析 YYYY-MM-DD，回傳「隔天 00:00」（交易所時區）；格式錯誤回傳 na
+parseDate(string cellText) =>
+    array<string> p = str.split(str.replace_all(str.trim(cellText), "/", "-"), "-")
+    int result = na
+    if array.size(p) == 3
+        float y = str.tonumber(array.get(p, 0))
+        float m = str.tonumber(array.get(p, 1))
+        float d = str.tonumber(array.get(p, 2))
+        if not na(y) and not na(m) and not na(d)
+            if y >= 1990 and y <= 2100 and m >= 1 and m <= 12 and d >= 1 and d <= 31
+                result := timestamp(syminfo.timezone, int(y), int(m), int(d), 0, 0, 0) + 86400000
+    result
+
+// 某欄位在第 lastRow 列（含）以前最後一次公布的列號；沒有則回傳 -1
+lastRowOf(matrix<float> data, int col, int lastRow) =>
+    int found = -1
+    int r = lastRow
+    while r >= 0 and found < 0
+        if not na(matrix.get(data, r, col))
+            found := r
+        r -= 1
+    found
+
+// 年增率 %：與約一年前（320～410 天）最接近 365 天的那一筆相比；找不到則回傳 na
+yoyOf(matrix<float> data, int col, int row) =>
+    float result = na
+    if row > 0
+        float t0 = matrix.get(data, row, 0)
+        float bestDiff = 46.0
+        float base = na
+        for r = 0 to row - 1
+            float v    = matrix.get(data, r, col)
+            float days = (t0 - matrix.get(data, r, 0)) / 86400000
+            float diff = math.abs(days - 365)
+            if not na(v) and diff < bestDiff
+                bestDiff := diff
+                base     := v
+        if not na(base) and base > 0
+            result := (matrix.get(data, row, col) / base - 1) * 100
+    result
+
+fmtAmt(float v) => na(v) ? "-" : str.tostring(v, format.volume)
+fmtPct(float v) => na(v) ? "-" : str.tostring(v, "0.0") + "%"
+fmtYoy(float v) => na(v) ? "-" : (v > 0 ? "+" : "") + str.tostring(v, "0.0") + "%"
+fmtDay(float t) => na(t) ? "-" : str.format_time(int(t), "yyyy-MM-dd", syminfo.timezone)
+yoyColor(float v) => na(v) ? color.gray : v >= 0 ? color.green : color.red
+
+// ============================================================================
+// 計算一：手動資料（只在第一根 K 棒解析一次）
+// ============================================================================
+var matrix<float> manual = matrix.new<float>(0, 7)
+var string badRows = ""
+
+if barstate.isfirst
+    string clean = str.replace_all(str.replace_all(rawText, "，", ","), "\t", ",")
+    array<string> rows = str.split(clean, "\n")
+    int rowNo = 0
+    for rowText in rows
+        rowNo += 1
+        string s = str.trim(rowText)
+        if s != "" and not str.startswith(s, "#")
+            array<string> f = str.split(s, ",")
+            bool rowOk  = false
+            string code = str.upper(str.trim(array.get(f, 0)))
+            // 欄數必須剛好 8 欄，可擋下千分位逗號造成的錯位
+            if array.size(f) == 8
+                int t = parseDate(array.get(f, 1))
+                [vArr,  okArr]  = parseNum(array.get(f, 2), 1e12)
+                [vGrr,  okGrr]  = parseNum(array.get(f, 3), 100)
+                [vNrr,  okNrr]  = parseNum(array.get(f, 4), 1000)
+                [vCrpo, okCrpo] = parseNum(array.get(f, 5), 1e12)
+                [vMod,  okMod]  = parseNum(array.get(f, 6), 100)
+                [vBill, okBill] = parseNum(array.get(f, 7), 1e12)
+                rowOk := not na(t) and okArr and okGrr and okNrr and okCrpo and okMod and okBill
+                if rowOk and (code == str.upper(syminfo.ticker) or code == str.upper(syminfo.prefix + ":" + syminfo.ticker))
+                    matrix.add_row(manual, matrix.rows(manual), array.from(float(t), vArr * unitMul, vGrr, vNrr, vCrpo * unitMul, vMod, vBill * unitMul))
+            if not rowOk
+                badRows += (badRows == "" ? "" : "、") + str.tostring(rowNo)
+    if matrix.rows(manual) > 1
+        matrix.sort(manual, C_TIME, order.ascending)
+
+// 依 K 棒收盤時間推進到「當時已公布」的最後一筆
+var int   curRow  = -1
+var float arr     = na
+var float grr     = na
+var float nrr     = na
+var float crpo    = na
+var float modRate = na
+var float billRep = na
+
+int barEnd  = nz(time_close, time)
+int numRows = matrix.rows(manual)
+while curRow + 1 < numRows and matrix.get(manual, math.min(curRow + 1, numRows - 1), C_TIME) <= barEnd
+    curRow  += 1
+    arr     := nz(matrix.get(manual, curRow, C_ARR),  arr)
+    grr     := nz(matrix.get(manual, curRow, C_GRR),  grr)
+    nrr     := nz(matrix.get(manual, curRow, C_NRR),  nrr)
+    crpo    := nz(matrix.get(manual, curRow, C_CRPO), crpo)
+    modRate := nz(matrix.get(manual, curRow, C_MOD),  modRate)
+    billRep := nz(matrix.get(manual, curRow, C_BILL), billRep)
+
+// ============================================================================
+// 計算二：Billings 估算（自動，共 3 次 request.financial 呼叫）
+// ============================================================================
+// gaps_on：只有新一季資料出現的那根 K 棒才有值，因此連續兩季數字相同也能分辨
+string finSym = ticker.standard(syminfo.tickerid)
+float revNew = request.financial(finSym, "TOTAL_REVENUE",               "FQ", barmerge.gaps_on, true, syminfo.currency)
+float dcNew  = request.financial(finSym, "DEFERRED_INCOME_CURRENT",     "FQ", barmerge.gaps_on, true, syminfo.currency)
+float dnNew  = request.financial(finSym, "DEFERRED_INCOME_NON_CURRENT", "FQ", barmerge.gaps_on, true, syminfo.currency)
+
+// 等待配對的本季資料
+var float pRev  = na
+var float pDc   = na
+var float pDn   = na
+var int   pRevT = na
+var int   pDcT  = na
+var int   pDnT  = na
+// 上一季已配對的資料
+var float lastDc = na
+var float lastDn = na
+var int   lastT  = na
+// 各季估算結果（相鄰元素必為連續季度）
+var array<float> estQ = array.new<float>()
+var float billEst    = na
+var float billEstYoy = na
+var bool  hasDeferred = false
+
+if not na(revNew)
+    pRev  := revNew
+    pRevT := time
+if not na(dcNew)
+    pDc  := dcNew
+    pDcT := time
+    hasDeferred := true
+if not na(dnNew)
+    pDn  := dnNew
+    pDnT := time
+
+bool newEst = false
+if not na(pRev) and not na(pDc)
+    if math.abs(pRevT - pDcT) <= MIN_GAP
+        int qT = math.max(pRevT, pDcT)
+        // 與上一季相隔太近視為重複資料，不當成新的一季
+        if na(lastT) or qT - nz(lastT) >= MIN_GAP
+            bool  dnFresh = not na(pDn) and math.abs(qT - nz(pDnT)) <= MIN_GAP
+            float qDn     = dnFresh ? pDn : na
+            bool  linked  = not na(lastT) and qT - nz(lastT) <= MAX_GAP
+            if not linked
+                array.clear(estQ)
+            // 非流動遞延收入：兩季都沒有 → 視為 0；只有其中一季有 → 無法比較，不估算
+            float dDn = na(qDn) and na(lastDn) ? 0.0 : qDn - lastDn
+            billEst := linked ? pRev + (pDc - lastDc) + dDn : na
+            array.push(estQ, billEst)
+            int   n    = array.size(estQ)
+            float base = n >= 5 ? array.get(estQ, n - 5) : na
+            billEstYoy := not na(base) and base > 0 ? (billEst / base - 1) * 100 : na
+            lastDc := pDc
+            lastDn := qDn
+            lastT  := qT
+            newEst := true
+        pRev := na
+        pDc  := na
+        pDn  := na
+
+// 圖表週期大於 1 個月時，一根 K 棒會包含多季，無法逐季計算
+bool tfOk = timeframe.in_seconds() <= timeframe.in_seconds("1M")
+float billEstShow    = tfOk ? billEst : na
+float billEstYoyShow = tfOk ? billEstYoy : na
+
+// ============================================================================
+// 繪圖
+// ============================================================================
+bool isAmt = viewMode == VIEW_AMT
+plot(isAmt ? arr     : na, "ARR（手動）",              color.aqua,   2, plot.style_stepline)
+plot(isAmt ? crpo    : na, "cRPO（手動）",             color.orange, 2, plot.style_stepline)
+plot(isAmt ? billRep : na, "Billings 公司公布（手動）", color.lime,   2, plot.style_stepline)
+plot(isAmt and showEst ? billEstShow : na, "Billings 估算（自動）", color.new(color.lime, 50), 1, plot.style_stepline)
+
+plot(isAmt ? na : grr,     "GRR %（手動）",       color.yellow,  2, plot.style_stepline)
+plot(isAmt ? na : nrr,     "NRR %（手動）",       color.aqua,    2, plot.style_stepline)
+plot(isAmt ? na : modRate, "模組採用率 %（手動）", color.fuchsia, 2, plot.style_stepline)
+plot(isAmt ? na : 100.0,   "100% 參考線",         color.new(color.gray, 50), 1)
+
+// ============================================================================
+// 數據表格
+// ============================================================================
+var table tbl = table.new(position.top_right, 5, 9, bgcolor = color.new(color.black, 20), border_width = 1)
+
+// 填入一列手動指標
+manualRow(int tblRow, string name, int col, bool isMoney) =>
+    int r    = lastRowOf(manual, col, curRow)
+    bool has = r >= 0
+    float v  = has ? matrix.get(manual, r, col) : na
+    float g  = has and isMoney ? yoyOf(manual, col, r) : na
+    float t  = has ? matrix.get(manual, r, 0) - 86400000 : na
+    table.cell(tbl, 0, tblRow, name, text_color = color.white, text_halign = text.align_left)
+    table.cell(tbl, 1, tblRow, isMoney ? fmtAmt(v) : fmtPct(v), text_color = color.white)
+    table.cell(tbl, 2, tblRow, fmtYoy(g), text_color = yoyColor(g))
+    table.cell(tbl, 3, tblRow, fmtDay(t), text_color = color.white)
+    table.cell(tbl, 4, tblRow, has ? "手動" : "待輸入", text_color = has ? color.white : color.orange)
+
+if showTable and barstate.islast
+    table.cell(tbl, 0, 0, syminfo.ticker, text_color = color.white, text_halign = text.align_left)
+    table.cell(tbl, 1, 0, "最新值", text_color = color.white)
+    table.cell(tbl, 2, 0, "年增", text_color = color.white)
+    table.cell(tbl, 3, 0, "資料日期", text_color = color.white)
+    table.cell(tbl, 4, 0, "來源", text_color = color.white)
+    manualRow(1, "ARR", C_ARR, true)
+    manualRow(2, "GRR", C_GRR, false)
+    manualRow(3, "NRR", C_NRR, false)
+    manualRow(4, "cRPO", C_CRPO, true)
+    manualRow(5, "模組採用率（" + modLabel + "）", C_MOD, false)
+    manualRow(6, "Billings（公司公布）", C_BILL, true)
+
+    string estNote = not tfOk ? "請用月線以下" : not hasDeferred ? "無遞延收入資料" : na(billEst) ? "資料不足" : "自動估算"
+    table.cell(tbl, 0, 7, "Billings（估算）", text_color = color.white, text_halign = text.align_left)
+    table.cell(tbl, 1, 7, fmtAmt(billEstShow), text_color = color.white)
+    table.cell(tbl, 2, 7, fmtYoy(billEstYoyShow), text_color = yoyColor(billEstYoyShow))
+    table.cell(tbl, 3, 7, na(billEstShow) ? "-" : fmtDay(lastT), text_color = color.white)
+    table.cell(tbl, 4, 7, estNote, text_color = na(billEstShow) ? color.orange : color.white)
+
+    if badRows != ""
+        table.cell(tbl, 0, 8, "輸入格式錯誤，已略過第 " + badRows + " 行", text_color = color.white, bgcolor = color.red)
+        table.merge_cells(tbl, 0, 8, 4, 8)
+
+// ============================================================================
+// 警報
+// ============================================================================
+bool nrrBelow  = not na(nrr) and nrr < 100
+bool nrrDrop   = nrrBelow and not nrrBelow[1]
+bool billShrink = newEst and tfOk and not na(billEstYoy) and billEstYoy < 0
+alertcondition(nrrDrop, "NRR 跌破 100%", "{{ticker}} NRR 低於 100%（手動輸入資料）")
+alertcondition(billShrink, "Billings 估算年減", "{{ticker}} 最新一季 Billings 估算值較去年同期減少")

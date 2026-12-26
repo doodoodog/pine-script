@@ -1,0 +1,140 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © max7708801314520tw
+
+//@version=6
+indicator("Strategic Asset Allocation (A/B/C/D)", shorttitle = "Strategic Asset Allocation", overlay = true, max_labels_count = 500)
+
+// ============================================================================
+// 輸入參數
+// ============================================================================
+grpMA   = "均線設定"
+src     = input.source(close, "價格來源", group = grpMA, tooltip = "計算 SMA 使用的價格")
+len20   = input.int(20,  "短均線 (預設 20)",  minval = 1, group = grpMA)
+len60   = input.int(60,  "季均線 (預設 60)",  minval = 1, group = grpMA)
+len120  = input.int(120, "半年線 (預設 120)", minval = 1, group = grpMA)
+len240  = input.int(240, "年線 (預設 240)",   minval = 1, group = grpMA)
+
+grpDisp   = "顯示設定"
+showMA    = input.bool(true,  "顯示 4 條均線",       group = grpDisp)
+showLabel = input.bool(true,  "轉策略時標示 A/B/C/D", group = grpDisp)
+showInit  = input.bool(true,  "標示初始策略",         group = grpDisp, tooltip = "資料足夠計算 SMA 240 的第一根 K 棒，依當時均線位置決定初始策略並標示")
+showBg    = input.bool(false, "依策略著色背景",       group = grpDisp)
+showTable = input.bool(true,  "右上角顯示目前策略",   group = grpDisp)
+
+// ============================================================================
+// 策略定義（1=A 悲觀, 2=B 相對悲觀, 3=C 相對樂觀, 4=D 樂觀）
+// ============================================================================
+ST_NONE = 0
+ST_A    = 1
+ST_B    = 2
+ST_C    = 3
+ST_D    = 4
+
+stName(int s) =>
+    s == ST_A ? "A" : s == ST_B ? "B" : s == ST_C ? "C" : s == ST_D ? "D" : "-"
+
+stDesc(int s) =>
+    s == ST_A ? "悲觀" : s == ST_B ? "相對悲觀" : s == ST_C ? "相對樂觀" : s == ST_D ? "樂觀" : "資料不足"
+
+stAlloc(int s) =>
+    s == ST_A ? "大盤 40% / 個股 20% / 現金 40%" :
+     s == ST_B ? "大盤 40% / 個股 30% / 現金 30%" :
+     s == ST_C ? "大盤 50% / 個股 35% / 現金 15%" :
+     s == ST_D ? "大盤 50% / 個股 50% / 現金 0%"  : "-"
+
+// D 綠、C 黃、B 橘、A 紅
+stColor(int s) =>
+    s == ST_A ? color.red : s == ST_B ? color.orange : s == ST_C ? color.yellow : s == ST_D ? color.green : color.gray
+
+// 黃色底用黑字，其他用白字，確保看得清楚
+stTextColor(int s) =>
+    s == ST_C ? color.black : color.white
+
+// ============================================================================
+// 計算
+// ============================================================================
+sma20  = ta.sma(src, len20)
+sma60  = ta.sma(src, len60)
+sma120 = ta.sma(src, len120)
+sma240 = ta.sma(src, len240)
+ready  = not na(sma20) and not na(sma60) and not na(sma120) and not na(sma240)
+
+// 多頭排列 / 空頭排列
+bullAlign = sma240 < sma120 and sma120 < sma60 and sma60 < sma20   // 策略 D 條件
+bearAlign = sma240 > sma120 and sma120 > sma60 and sma60 > sma20   // 策略 A 條件
+
+// ============================================================================
+// 狀態機：決定目前所處策略
+// ============================================================================
+var int state    = ST_NONE
+var int sinceBar = na
+int prevState    = state       // 上一根 K 棒收盤時的策略
+int newState     = state
+
+if ready
+    if state == ST_NONE
+        // 初始化：依目前均線位置推定起始策略
+        newState := bullAlign ? ST_D : bearAlign ? ST_A : sma20 > sma240 ? ST_C : ST_B
+    // 任何狀態 → D：SMA 240 < 120 < 60 < 20
+    else if bullAlign and state != ST_D
+        newState := ST_D
+    // 任何狀態 → A：SMA 240 > 120 > 60 > 20
+    else if bearAlign and state != ST_A
+        newState := ST_A
+    // D → C：SMA 20 < SMA 120
+    else if state == ST_D and sma20 < sma120
+        newState := ST_C
+    // C → B：SMA 20 < SMA 240
+    else if state == ST_C and sma20 < sma240
+        newState := ST_B
+    // B → C：SMA 20 > SMA 60、120、240
+    else if state == ST_B and sma20 > sma60 and sma20 > sma120 and sma20 > sma240
+        newState := ST_C
+    // A → B：SMA 20 與 SMA 60 皆 > SMA 120
+    else if state == ST_A and sma20 > sma120 and sma60 > sma120
+        newState := ST_B
+
+isInit  = prevState == ST_NONE and newState != ST_NONE
+changed = prevState != ST_NONE and newState != prevState
+state  := newState
+
+if isInit or changed
+    sinceBar := bar_index
+
+// ============================================================================
+// 訊號標示：剛轉策略的第一根 K 棒
+// ============================================================================
+if showLabel and (changed or (isInit and showInit))
+    tip = (isInit ? "初始策略 " : "轉為策略 ") + stName(state) + "（" + stDesc(state) + "）\n" +
+         stAlloc(state) + "\n日期：" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone)
+    label.new(bar_index, high, stName(state), yloc = yloc.abovebar, style = label.style_label_down,
+         color = isInit ? color.new(stColor(state), 50) : stColor(state), textcolor = stTextColor(state),
+         size = size.normal, tooltip = tip)
+
+// ============================================================================
+// 繪圖
+// ============================================================================
+plot(showMA ? sma20  : na, "SMA 20",  color.yellow,  1)
+plot(showMA ? sma60  : na, "SMA 60",  color.aqua,    1)
+plot(showMA ? sma120 : na, "SMA 120", color.fuchsia, 1)
+plot(showMA ? sma240 : na, "SMA 240", color.white,   2)
+
+bgcolor(showBg and state != ST_NONE ? color.new(stColor(state), 90) : na, title = "策略背景")
+
+var table infoTbl = table.new(position.top_right, 2, 3, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    table.cell(infoTbl, 0, 0, "目前策略", text_color = color.white)
+    table.cell(infoTbl, 1, 0, stName(state) + "（" + stDesc(state) + "）", text_color = stTextColor(state), bgcolor = stColor(state))
+    table.cell(infoTbl, 0, 1, "配置", text_color = color.white)
+    table.cell(infoTbl, 1, 1, stAlloc(state), text_color = color.white)
+    table.cell(infoTbl, 0, 2, "已持續", text_color = color.white)
+    table.cell(infoTbl, 1, 2, na(sinceBar) ? "-" : str.tostring(bar_index - sinceBar + 1) + " 根 K 棒", text_color = color.white)
+
+// ============================================================================
+// 警報
+// ============================================================================
+alertcondition(changed and state == ST_A, "轉為策略 A", "轉為策略 A（悲觀）：大盤 40% / 個股 20% / 現金 40%")
+alertcondition(changed and state == ST_B, "轉為策略 B", "轉為策略 B（相對悲觀）：大盤 40% / 個股 30% / 現金 30%")
+alertcondition(changed and state == ST_C, "轉為策略 C", "轉為策略 C（相對樂觀）：大盤 50% / 個股 35% / 現金 15%")
+alertcondition(changed and state == ST_D, "轉為策略 D", "轉為策略 D（樂觀）：大盤 50% / 個股 50% / 現金 0%")
+alertcondition(changed, "任何策略切換", "{{ticker}} 策略切換，請查看圖表標示")

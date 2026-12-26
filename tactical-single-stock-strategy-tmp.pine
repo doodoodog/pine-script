@@ -1,0 +1,157 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © max7708801314520tw
+
+//@version=6
+indicator("個股戰術策略：多頭排列跌破半年線 Rebalance / 空頭排列後月線上穿季線建倉", shorttitle = "Tactical Rebalance", overlay = true, max_labels_count = 500)
+
+// ============================================================================
+// 輸入參數
+// ============================================================================
+grpMA    = "半年線設定"
+src      = input.source(close, "價格來源", group = grpMA, tooltip = "判斷是否跌破半年線所用的價格，預設為收盤價")
+lenHalf  = input.int(120, "半年線長度", minval = 1, group = grpMA, tooltip = "日線約 120 根 K 棒 ≈ 半年")
+lenShort = input.int(20,  "短期均線長度（月線）", minval = 1, group = grpMA, tooltip = "多頭排列條件：SMA20 > SMA120")
+lenMid   = input.int(60,  "中期均線長度（季線）", minval = 1, group = grpMA, tooltip = "多頭排列條件：SMA60 > SMA120")
+lenLong  = input.int(240, "長期均線長度（年線）", minval = 1, group = grpMA, tooltip = "多頭排列條件：SMA120 > SMA240")
+
+grpDisp    = "顯示設定"
+showMA     = input.bool(true,  "顯示半年線",                 group = grpDisp)
+showLabel  = input.bool(true,  "多頭排列下跌破半年線時標示 Rebalance", group = grpDisp)
+showReclaim = input.bool(false, "站回半年線時標示",          group = grpDisp, tooltip = "收盤價由下往上突破半年線時，在 K 棒下方標示")
+showBg     = input.bool(false, "在半年線下方時著色背景",     group = grpDisp)
+showTable  = input.bool(true,  "右上角顯示目前狀態",       group = grpDisp)
+
+grpEntry   = "建倉訊號設定"
+showEntry  = input.bool(true, "空頭排列後 SMA20 上穿 SMA60 時標示建倉", group = grpEntry,
+     tooltip = "先出現空頭排列（SMA240 > SMA120 > SMA60 > SMA20），之後 SMA20 由下往上穿越 SMA60 時，標示「建倉」")
+entryWindow = input.int(0, "空頭排列後有效 K 棒數（0 = 不限）", minval = 0, group = grpEntry,
+     tooltip = "最後一次出現空頭排列後，須在幾根 K 棒內出現 SMA20 上穿 SMA60 才算建倉訊號；0 代表不限制")
+showEntryMA = input.bool(false, "顯示 SMA20 / SMA60", group = grpEntry)
+
+grpPull    = "均線回測 Buy 訊號"
+showPull120 = input.bool(true, "標示 SMA 120 回測 buy", group = grpPull,
+     tooltip = "SMA20 與 SMA60 皆 > SMA120，但收盤價 < SMA120 時標示；僅在條件剛成立的第一根 K 棒標示")
+showPull240 = input.bool(true, "標示 SMA 240 回測 buy", group = grpPull,
+     tooltip = "SMA60 與 SMA120 皆 > SMA240，但收盤價 < SMA240 時標示；僅在條件剛成立的第一根 K 棒標示")
+
+grpLines   = "均線顯示（SMA 20 / 60 / 120 / 240）"
+showAllMA  = input.bool(true, "一鍵顯示 4 條均線", group = grpLines,
+     tooltip = "勾選時同時顯示 SMA20、SMA60、SMA120、SMA240；取消勾選則 4 條一起隱藏（上方個別的半年線 / SMA20、SMA60 顯示選項仍各自有效）")
+colMA20    = input.color(color.yellow,  "SMA20 顏色",  group = grpLines, inline = "c1", tooltip = "月線顏色")
+colMA60    = input.color(color.aqua,    "SMA60 顏色",  group = grpLines, inline = "c1")
+colMA120   = input.color(color.white,   "SMA120 顏色", group = grpLines, inline = "c2", tooltip = "半年線顏色")
+colMA240   = input.color(color.orange,  "SMA240 顏色", group = grpLines, inline = "c2")
+
+// ============================================================================
+// 計算（有狀態的 ta.* 函式一律在全域每根 K 棒計算）
+// ============================================================================
+smaHalf   = ta.sma(src, lenHalf)
+smaShort  = ta.sma(src, lenShort)
+smaMid    = ta.sma(src, lenMid)
+smaLong   = ta.sma(src, lenLong)
+ready     = not na(smaHalf) and not na(smaShort) and not na(smaMid) and not na(smaLong)
+belowHalf = ready and src < smaHalf
+
+// 多頭排列：SMA20 與 SMA60 皆 > SMA120，且 SMA120 > SMA240
+bullAlign = ready and smaShort > smaHalf and smaMid > smaHalf and smaHalf > smaLong
+
+// 空頭排列：SMA240 > SMA120 > SMA60 > SMA20
+bearAlign = ready and smaLong > smaHalf and smaHalf > smaMid and smaMid > smaShort
+
+// 均線回測：均線維持多頭，但收盤價跌到下方均線之下（以 K 棒收盤確認，不會重繪）
+pull120     = ready and smaShort > smaHalf and smaMid > smaHalf and close < smaHalf
+pull240     = ready and smaMid > smaLong and smaHalf > smaLong and close < smaLong
+pull120Sig  = pull120 and not pull120[1]   // 條件剛成立的第一根 K 棒
+pull240Sig  = pull240 and not pull240[1]
+
+// SMA20 上穿 SMA60（以 K 棒收盤確認，不會重繪）
+crossUp2060 = ta.crossover(smaShort, smaMid)
+
+// 記錄最近一次空頭排列的 K 棒；之後 SMA20 上穿 SMA60 即為「開始建倉」
+var int   lastBearBar = na
+var bool  bearArmed   = false
+var int   lastEntryBar = na
+if bearAlign
+    lastBearBar := bar_index
+    bearArmed   := true
+withinWindow = entryWindow == 0 or (not na(lastBearBar) and bar_index - lastBearBar <= entryWindow)
+startEntry   = bearArmed and withinWindow and crossUp2060
+if startEntry
+    bearArmed    := false   // 一輪空頭排列只觸發一次建倉訊號
+    lastEntryBar := bar_index
+
+// 跌破 / 站回半年線（以 K 棒收盤確認，不會重繪）
+crossDown = ta.crossunder(src, smaHalf)
+breakDown = crossDown and bullAlign   // 僅在多頭排列下才算有效的 Rebalance 訊號
+reclaim   = ta.crossover(src, smaHalf)
+
+// 記錄最近一次跌破半年線的 K 棒
+var int lastBreakBar = na
+if breakDown
+    lastBreakBar := bar_index
+
+// ============================================================================
+// 訊號標示
+// ============================================================================
+if showLabel and breakDown
+    tip = "多頭排列下跌破半年線 → Rebalance\n收盤：" + str.tostring(src, format.mintick) +
+         "\n半年線：" + str.tostring(smaHalf, format.mintick) +
+         "\n日期：" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone)
+    label.new(bar_index, high, "Rebalance", yloc = yloc.abovebar, style = label.style_label_down,
+         color = color.red, textcolor = color.white, size = size.normal, tooltip = tip)
+
+if showEntry and startEntry
+    tipE = "空頭排列後 SMA20 上穿 SMA60 → 開始建倉\nSMA20：" + str.tostring(smaShort, format.mintick) +
+         "\nSMA60：" + str.tostring(smaMid, format.mintick) +
+         "\n日期：" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone)
+    label.new(bar_index, low, "Buy", yloc = yloc.belowbar, style = label.style_label_up,
+         color = color.lime, textcolor = color.black, size = size.normal, tooltip = tipE)
+
+if showPull120 and pull120Sig
+    tip120 = "SMA20 & SMA60 > SMA120，收盤 < SMA120 → SMA 120 回測 buy\n收盤：" + str.tostring(close, format.mintick) +
+         "\nSMA120：" + str.tostring(smaHalf, format.mintick) +
+         "\n日期：" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone)
+    label.new(bar_index, low, "SMA 120 回測 buy", yloc = yloc.belowbar, style = label.style_label_up,
+         color = color.teal, textcolor = color.white, size = size.small, tooltip = tip120)
+
+if showPull240 and pull240Sig
+    tip240 = "SMA60 & SMA120 > SMA240，收盤 < SMA240 → SMA 240 回測 buy\n收盤：" + str.tostring(close, format.mintick) +
+         "\nSMA240：" + str.tostring(smaLong, format.mintick) +
+         "\n日期：" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone)
+    label.new(bar_index, low, "SMA 240 回測 buy", yloc = yloc.belowbar, style = label.style_label_up,
+         color = color.blue, textcolor = color.white, size = size.small, tooltip = tip240)
+
+plotshape(showReclaim and reclaim, "站回半年線", shape.triangleup, location.belowbar, color.green, size = size.small)
+
+// ============================================================================
+// 繪圖
+// ============================================================================
+// 4 條均線：「一鍵顯示 4 條均線」開啟時全部顯示；關閉時仍保留原本個別的顯示選項
+plot(showAllMA or showEntryMA ? smaShort : na, "SMA20",       colMA20,  1)
+plot(showAllMA or showEntryMA ? smaMid   : na, "SMA60",       colMA60,  1)
+plot(showAllMA or showMA      ? smaHalf  : na, "半年線 SMA",    colMA120, 2)
+plot(showAllMA                ? smaLong  : na, "SMA240",      colMA240, 2)
+bgcolor(showBg and belowHalf ? color.new(color.red, 90) : na, title = "半年線下方背景")
+
+var table infoTbl = table.new(position.top_right, 2, 4, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    string stTxt = not ready ? "資料不足" : belowHalf ? "半年線下方" : "半年線上方"
+    color  stBg  = not ready ? color.gray : belowHalf ? color.red : color.green
+    table.cell(infoTbl, 0, 0, "目前狀態", text_color = color.white)
+    table.cell(infoTbl, 1, 0, stTxt, text_color = color.white, bgcolor = stBg)
+    table.cell(infoTbl, 0, 1, "距上次 Rebalance", text_color = color.white)
+    table.cell(infoTbl, 1, 1, na(lastBreakBar) ? "-" : str.tostring(bar_index - lastBreakBar) + " 根 K 棒", text_color = color.white)
+    table.cell(infoTbl, 0, 2, "等待建倉", text_color = color.white)
+    table.cell(infoTbl, 1, 2, bearArmed and withinWindow ? "是（空頭排列已出現）" : "否", text_color = color.white,
+         bgcolor = bearArmed and withinWindow ? color.orange : color.new(color.black, 20))
+    table.cell(infoTbl, 0, 3, "距上次建倉", text_color = color.white)
+    table.cell(infoTbl, 1, 3, na(lastEntryBar) ? "-" : str.tostring(bar_index - lastEntryBar) + " 根 K 棒", text_color = color.white)
+
+// ============================================================================
+// 警報
+// ============================================================================
+alertcondition(breakDown, "多頭排列跌破半年線 Rebalance", "{{ticker}} 多頭排列下收盤跌破半年線，執行 Rebalance")
+alertcondition(startEntry, "空頭排列後 SMA20 上穿 SMA60 建倉", "{{ticker}} 空頭排列後 SMA20 上穿 SMA60，開始建倉")
+alertcondition(pull120Sig, "SMA 120 回測 buy", "{{ticker}} SMA20 & SMA60 > SMA120，收盤跌破 SMA120：SMA 120 回測 buy")
+alertcondition(pull240Sig, "SMA 240 回測 buy", "{{ticker}} SMA60 & SMA120 > SMA240，收盤跌破 SMA240：SMA 240 回測 buy")
+alertcondition(reclaim,   "站回半年線",           "{{ticker}} 收盤站回半年線")

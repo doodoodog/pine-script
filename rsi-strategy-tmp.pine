@@ -1,0 +1,469 @@
+//@version=6
+strategy("RSI 策略",
+     overlay           = true,
+     initial_capital   = 100000,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 100,
+     commission_type   = strategy.commission.percent,
+     // 台股成本：買進手續費 0.1425%、賣出手續費 0.1425% + 證交稅 0.3%，一買一賣合計 0.585%
+     // TradingView 的手續費買賣兩邊相同，所以每邊設 0.585% / 2 = 0.2925%，一買一賣總成本與實際相同
+     // ETF 證交稅為 0.1% → 每邊改 0.1925；手續費有折扣請自行調低
+     commission_value  = 0.2925,
+     slippage          = 1,
+     pyramiding        = 0,
+     margin_long       = 100,
+     margin_short      = 100,
+     max_labels_count  = 500)
+
+// ═══════════════════ 輸入參數 ═══════════════════
+grpRsi  = "RSI 設定"
+rsiLen     = input.int(14,   "RSI 週期", minval = 1, group = grpRsi, tooltip = "RSI 計算週期（請與你圖上的 RSI 指標一致）")
+osLevel    = input.float(35, "超賣門檻", group = grpRsi, tooltip = "RSI 需先跌到此值以下，才開始等待起漲")
+midLevel   = input.float(50, "站上門檻", group = grpRsi, tooltip = "RSI 向上穿越此值的當天為起算日")
+
+grpSig  = "訊號條件"
+holdBars    = input.int(5, "起算後經過天數", minval = 1, group = grpSig, tooltip = "穿越 50 當天為第 0 天，之後第 N 根 K 棒 RSI 仍在 50 以上才標示 Buy")
+maxBelow    = input.int(1, "允許連續跌破根數", minval = 0, group = grpSig, tooltip = "計數途中 RSI 可連續幾根 ≤ 50（之後必須站回）\n1 = 跌破後下一根必須站回\n0 = 完全不允許跌破")
+keepArmed   = input.bool(true, "作廢後保留待命", group = grpSig, tooltip = "勾選：計數作廢後，RSI 再次穿越 50 即重新起算，不必重新跌到超賣門檻\n不勾：作廢後必須重新跌到超賣門檻以下")
+maxLookback = input.int(0, "觸底後最長等待 K 棒數", minval = 0, group = grpSig, tooltip = "從最後一次 RSI ≤ 超賣門檻 到穿越 50 最多允許幾根 K 棒；0 = 不限制")
+
+grpMa   = "均線過濾"
+useMaFilter  = input.bool(true, "啟用 SMA 配對過濾", group = grpMa, tooltip = "收盤價在 SMA 以下時，Buy 訊號兩兩一組，只買每組第 1 個，第 2 個略過\n收盤價在 SMA 以上時，每個 Buy 都進場")
+maLen        = input.int(240, "SMA 週期", minval = 1, group = grpMa)
+showMa       = input.bool(true, "顯示 SMA 線", group = grpMa)
+useReclaim   = input.bool(true, "略過後站回買入", group = grpMa, tooltip = "被略過的 Buy 之後，第一次出現「收盤 > SMA 且 RSI ≥ 站回 RSI 門檻」→ 標示 Buy（站回）")
+reclaimRsi   = input.float(50, "站回 RSI 門檻", group = grpMa, tooltip = "站回 SMA 時 RSI 需大於等於此值")
+
+grpTrend = "季線買入"
+useTrendBuy = input.bool(true, "啟用季線買入", group = grpTrend, tooltip = "收盤站上 SMA 240 後，觀察 N 根 K 棒，若在季線上的比例達門檻 → 標示 Buy（季線）")
+qLen        = input.int(60, "季線週期", minval = 1, group = grpTrend, tooltip = "台股季線一般為 60 日（「跌破季線出場」也用這條）")
+showQ       = input.bool(true, "顯示季線", group = grpTrend)
+watchLen    = input.int(15, "觀察 K 棒數", minval = 1, group = grpTrend, tooltip = "站上 SMA 240 的下一根開始計算，共觀察幾根")
+ratioNum    = input.int(2, "比例分子", minval = 1, group = grpTrend, tooltip = "例：2/3 → 分子 2、分母 3")
+ratioDen    = input.int(3, "比例分母", minval = 1, group = grpTrend)
+cancelBreak = input.bool(true, "觀察期跌破 240 取消", group = grpTrend, tooltip = "觀察期間收盤跌回 SMA 240 以下 → 本次觀察取消")
+noRepeatQ   = input.bool(true, "連續季線 Buy 略過", group = grpTrend, tooltip = "上一次 Buy 也是季線 Buy → 本次季線 Buy 略過，等下一個季線 Buy 才買入\n中間若出現其他 Buy（RSI / 站回 / 回檔），季線 Buy 照常買入")
+
+grpPull = "強勢回檔買入"
+usePullBuy = input.bool(true, "啟用強勢回檔買入", group = grpPull, tooltip = "RSI 連續 N 個交易日 ≥ 強勢門檻 → 等待；之後 RSI 第一次 ≤ 回檔門檻 → 標示 Buy（回檔）")
+obLevel    = input.float(70, "強勢 RSI 門檻", group = grpPull, tooltip = "RSI 大於等於此值算強勢")
+obBars     = input.int(5, "連續強勢天數", minval = 1, group = grpPull, tooltip = "RSI 需連續幾根 K 棒 ≥ 強勢門檻")
+pullLevel  = input.float(40, "回檔 RSI 門檻", group = grpPull, tooltip = "等待中 RSI 第一次小於等於此值 → Buy（預設 40）")
+pullMaxBars = input.int(20, "等待回檔最長 K 棒數", minval = 0, group = grpPull, tooltip = "【新增】開始等待回檔後，超過幾根 K 棒還沒回到門檻就取消等待；0 = 不限制（原版行為）")
+pullCancelMa = input.bool(true, "等待中跌破 SMA 取消", group = grpPull, tooltip = "【新增】等待回檔期間，收盤跌破 SMA 240 → 取消等待，避免趨勢已轉空還買進")
+
+grpStrong = "強勢 RSI 回 50 買入"
+useStrongBuy = input.bool(true, "啟用 Buy SRSI", group = grpStrong, tooltip = "RSI 連續 N 個交易日 ≥ 強勢門檻 → 等待；之後 RSI 第一次 ≤ 回落門檻 → 標示 Buy SRSI")
+strongLevel  = input.float(70, "強勢 RSI 門檻", group = grpStrong, tooltip = "RSI 大於等於此值算強勢")
+strongBars   = input.int(2, "連續強勢天數", minval = 1, group = grpStrong, tooltip = "RSI 需連續幾根 K 棒 ≥ 強勢門檻（預設 2 天以上）")
+strongDrop   = input.float(50, "回落 RSI 門檻", group = grpStrong, tooltip = "等待中 RSI 第一次小於等於此值 → Buy SRSI（預設 50）")
+useStrongMa  = input.bool(true, "需 SMA 5、20 站上 SMA 60", group = grpStrong, tooltip = "RSI 回落到門檻當根，SMA 5 與 SMA 20 都必須在 SMA 60 之上才標示 Buy SRSI\n條件不成立 → 本次取消，需重新連續強勢才會再等待")
+sFastLen     = input.int(5,  "短均線週期", minval = 1, group = grpStrong)
+sMidLen      = input.int(20, "中均線週期", minval = 1, group = grpStrong)
+sSlowLen     = input.int(60, "長均線週期", minval = 1, group = grpStrong)
+
+grpSell = "賣出條件（Sell）"
+SELL_ORIG = "原版：跌破 SMA 後 RSI ≤ 門檻"
+SELL_BRK  = "跌破 SMA 確認即賣"
+SELL_RB   = "跌破 SMA 後反彈失敗才賣"
+useMaSell    = input.bool(true, "啟用 SMA 賣出", group = grpSell, tooltip = "只在收盤低於 SMA 時才會賣出；同一段跌破期間只標示一次，站回 SMA 以上後重置")
+sellMode     = input.string(SELL_BRK, "賣出方式", options = [SELL_ORIG, SELL_BRK, SELL_RB], group = grpSell,
+     tooltip = "【新增】\n原版：跌破 SMA 後第一次 RSI ≤ 賣出門檻（容易賣在超賣區，也就是 RSI Buy 的待命區）\n跌破 SMA 確認即賣：連續 N 根收盤在 SMA 下就賣，較早出場\n反彈失敗才賣：跌破後先等 RSI 反彈到「反彈 RSI」以上，之後 RSI 又跌回「失敗 RSI」以下、且仍在 SMA 下 → 賣出，不在急跌的超賣點賣")
+sellRsi      = input.float(35, "賣出 RSI 門檻（原版用）", group = grpSell, tooltip = "原版模式：跌破 SMA 後，RSI 小於等於此值時賣出")
+brkBars      = input.int(2, "跌破確認根數", minval = 1, group = grpSell, tooltip = "跌破 SMA 確認即賣：需連續幾根收盤在 SMA 下")
+rbHigh       = input.float(50, "反彈 RSI", group = grpSell, tooltip = "反彈失敗模式：跌破後 RSI 需先回升到此值以上，才算出現反彈")
+rbLow        = input.float(45, "失敗 RSI", group = grpSell, tooltip = "反彈失敗模式：反彈後 RSI 跌回此值以下（仍在 SMA 下）→ Sell")
+noRepeatSell = input.bool(true, "連續 Sell 略過", group = grpSell, tooltip = "上一個訊號是 Sell、中間沒有任何 Buy → 本次 Sell 略過（不平倉）\n略過後下一個 Sell 照常標示；中間出現任何 Buy 則重新計算")
+
+grpFast = "快速出場（新增）"
+FAST_OFF   = "關閉"
+FAST_Q     = "收盤跌破季線"
+FAST_TRAIL = "移動停損"
+FAST_BOTH  = "兩者皆用"
+fastMode   = input.string(FAST_TRAIL, "快速出場方式", options = [FAST_OFF, FAST_Q, FAST_TRAIL, FAST_BOTH], group = grpFast,
+     tooltip = "比 SMA 240 賣出更早的保護\n收盤跌破季線：進場後曾站上季線，之後連續 N 根收盤跌破季線 → 平倉\n移動停損：從持倉期間最高價回落 X% → 平倉（盤中觸價，下一根有效）")
+qExitBars  = input.int(2, "跌破季線確認根數", minval = 1, group = grpFast, tooltip = "連續幾根收盤在季線下才出場")
+trailPct   = input.float(15.0, "移動停損 %", minval = 0.5, step = 0.5, group = grpFast, tooltip = "從持倉後最高價回落多少 % 出場")
+showTrail  = input.bool(true, "顯示移動停損線", group = grpFast)
+
+grpExit = "其他出場設定（預設關閉）"
+useRsiExit = input.bool(false, "RSI 跌破門檻出場", group = grpExit, tooltip = "開啟後，不論是否在 SMA 之上，RSI 跌破門檻都會平倉")
+exitLevel  = input.float(50,   "RSI 出場門檻",     group = grpExit, tooltip = "RSI 向下跌破此值時平倉")
+useSL      = input.bool(false, "啟用停損",         group = grpExit)
+slPct      = input.float(5.0,  "停損 %", minval = 0.1, step = 0.5, group = grpExit)
+useTP      = input.bool(false, "啟用停利",         group = grpExit)
+tpPct      = input.float(10.0, "停利 %", minval = 0.1, step = 0.5, group = grpExit)
+
+grpDbg  = "除錯"
+onlyBuySell = input.bool(false, "只顯示 Buy / Sell 標籤", group = grpDbg, tooltip = "勾選：圖上只保留 Buy / Sell 標籤（以及均線）\n隱藏略過標籤、除錯標記、計數天數與背景色")
+showDebug = input.bool(true, "顯示除錯標記", group = grpDbg, tooltip = "▲觸=觸及超賣、●起=穿越 50 起算、數字=第幾天、✕=作廢、季✕=季線觀察失敗、強=連續強勢達標開始等回檔、回✕=回檔等待逾期或跌破 SMA 取消、強R=強勢 RSI 達標開始等回落 50、SR✕=回落時均線條件不符、彈=跌破後出現反彈")
+
+showExtra = not onlyBuySell                // 是否顯示 Buy / Sell 以外的標示
+dbgOn     = showDebug and showExtra       // 除錯標記是否顯示
+
+// ═══════════════════ 計算 ═══════════════════
+// v6 的 and / or 為惰性求值，有狀態的 ta.* 函式一律先在全域每根計算
+rsi          = ta.rsi(close, rsiLen)
+crossUp      = ta.crossover(rsi, midLevel)
+rsiCrossDown = ta.crossunder(rsi, exitLevel)
+ma           = ta.sma(close, maLen)
+maQ          = ta.sma(close, qLen)
+maCrossUp    = ta.crossover(close, ma)
+belowMa = not na(ma) and close < ma      // SMA 尚未算出（前 240 根）視為不在均線下
+aboveMa = not na(ma) and close > ma
+crossAboveMa = not na(ma) and maCrossUp
+sFast   = ta.sma(close, sFastLen)
+sMid    = ta.sma(close, sMidLen)
+sSlow   = ta.sma(close, sSlowLen)
+srsiMaOk = not useStrongMa or (sFast > sSlow and sMid > sSlow)   // SMA 5、20 都在 SMA 60 之上
+
+var bool armed          = false   // 已觸及超賣區，等待穿越 50
+var int  lastOSBar      = na      // 最後一次 RSI ≤ 超賣門檻 的 bar_index
+var bool counting       = false   // 已穿越 50，計數中
+var int  barsAfter      = 0       // 穿越 50 之後經過的 K 棒數
+var int  belowStreak    = 0       // 計數中 RSI 連續 ≤ 50 的根數
+var int  pairCount      = 0       // 均線下 Buy 訊號的配對計數
+var bool sellFired      = false   // 本段均線下期間是否已出現過 Sell 條件
+var bool pendingReclaim = false   // 有被略過的 Buy，等待站回 SMA
+var bool watching       = false   // 站上 240 後，季線觀察中
+var int  watchBars      = 0       // 已觀察 K 棒數
+var int  aboveQCount    = 0       // 觀察期間收盤在季線上的根數
+var int  obStreak       = 0       // RSI 連續 ≥ 強勢門檻 的根數
+var bool pullArmed      = false   // 強勢達標，等待回檔
+var int  pullArmBar     = na      // 開始等待回檔的 bar_index
+var int  strongStreak   = 0       // RSI 連續 ≥ 強勢門檻 的根數（Buy SRSI 用）
+var bool strongArmed    = false   // 連續強勢達標，等待 RSI 回落到 50
+var int  lastBuyType    = 0       // 上一次 Buy 種類：0=無、1=RSI/站回/回檔/SRSI、2=季線、3=季線已略過
+var int  lastSellState  = 0       // Sell 狀態：0=上個訊號非 Sell、1=上個訊號是 Sell、2=Sell 已略過
+var int  maBelowStreak  = 0       // 收盤連續在 SMA 下的根數
+var bool rbSeen         = false   // 本段跌破期間是否已出現反彈（反彈失敗模式用）
+bool     buySignal      = false   // 原始 Buy 訊號（RSI 條件成立）
+bool     startSignal    = false   // 除錯用：起算日
+bool     failSignal     = false   // 除錯用：作廢
+
+// 1) RSI 進入超賣區 → 全部重置，進入待命
+if rsi <= osLevel
+    armed       := true
+    lastOSBar   := bar_index
+    counting    := false
+    barsAfter   := 0
+    belowStreak := 0
+
+// 2) 計數中：每根 +1，檢查跌破是否在允許範圍內
+else if counting
+    barsAfter += 1
+    if rsi > midLevel
+        belowStreak := 0                 // 站回 50 以上，跌破紀錄清除
+    else
+        belowStreak += 1
+        if belowStreak > maxBelow        // 跌破太久沒站回 → 作廢
+            failSignal  := true
+            counting    := false
+            armed       := keepArmed     // 依設定決定是否保留待命
+            barsAfter   := 0
+            belowStreak := 0
+    // 已滿 N 根且當根 RSI 在 50 以上 → Buy
+    if counting and barsAfter >= holdBars and rsi > midLevel
+        buySignal   := true
+        counting    := false
+        armed       := false
+        barsAfter   := 0
+        belowStreak := 0
+
+// 3) 待命中且 RSI 向上穿越 50 → 起算日（第 0 天）
+else if armed and crossUp
+    bool inWindow = maxLookback == 0 or (bar_index - lastOSBar) <= maxLookback
+    if inWindow
+        startSignal := true
+        counting    := true
+        barsAfter   := 0
+        belowStreak := 0
+    else
+        armed := false                   // 超過等待期限，取消待命
+
+// ═══════════════════ SMA 配對過濾 ═══════════════════
+// 收盤站回 SMA 以上 → 配對歸零、Sell 標記重置
+if not belowMa
+    pairCount := 0
+    sellFired := false
+
+bool tradeSignal   = false   // 實際進場的 Buy（RSI 訊號）
+bool skipSignal    = false   // 被略過的 Buy（每組第 2 個）
+bool reclaimSignal = false   // 略過後站回 SMA 的 Buy
+
+if buySignal
+    if useMaFilter and belowMa
+        pairCount += 1
+        if pairCount % 2 == 1            // 每組第 1 個 → 進場
+            tradeSignal := true
+        else                             // 每組第 2 個 → 略過，開始等待站回
+            skipSignal  := true
+            if useReclaim
+                pendingReclaim := true
+    else
+        tradeSignal := true              // 均線上或未啟用過濾 → 照常進場
+
+// 略過後：第一次收盤站上 SMA 且 RSI ≥ 門檻 → Buy（站回）
+if pendingReclaim and not skipSignal and aboveMa and rsi >= reclaimRsi
+    reclaimSignal  := true
+    pendingReclaim := false
+
+// 等待站回期間若已有新的 RSI Buy 進場，取消等待
+if tradeSignal
+    pendingReclaim := false
+
+// ═══════════════════ 強勢回檔買入 ═══════════════════
+bool pullSignal = false   // 強勢回檔 Buy
+bool pullStart  = false   // 除錯用：開始等待回檔
+bool pullCancel = false   // 除錯用：等待逾期或跌破 SMA 取消
+
+// 累計 RSI 連續 ≥ 強勢門檻 的根數
+obStreak := rsi >= obLevel ? obStreak + 1 : 0
+
+// 連續強勢達標 → 開始等待回檔
+if usePullBuy and obStreak >= obBars and not pullArmed
+    pullArmed  := true
+    pullStart  := true
+    pullArmBar := bar_index
+
+// 【新增】等待太久或跌破 SMA → 取消等待
+if pullArmed and not pullStart
+    bool tooLong = pullMaxBars > 0 and bar_index - pullArmBar > pullMaxBars
+    if tooLong or (pullCancelMa and belowMa)
+        pullArmed  := false
+        pullCancel := true
+
+// 等待中 RSI 第一次 ≤ 回檔門檻（預設 40）→ Buy（回檔）
+if pullArmed and rsi <= pullLevel
+    pullSignal := true
+    pullArmed  := false
+
+// ═══════════════════ 強勢 RSI 回 50 買入（Buy SRSI）═══════════════════
+bool strongSignal = false   // Buy SRSI
+bool strongStart  = false   // 除錯用：開始等待回落
+
+// 累計 RSI 連續 ≥ 強勢門檻 的根數
+strongStreak := rsi >= strongLevel ? strongStreak + 1 : 0
+
+// 連續強勢達標（預設 2 天以上 RSI ≥ 70）→ 開始等待回落
+if useStrongBuy and strongStreak >= strongBars and not strongArmed
+    strongArmed := true
+    strongStart := true
+
+bool strongMaFail = false   // 除錯用：回落時均線條件不成立
+
+// 等待中 RSI 第一次 ≤ 回落門檻（預設 50）→ 檢查均線，成立才 Buy SRSI
+if strongArmed and rsi <= strongDrop
+    if srsiMaOk
+        strongSignal := true
+    else
+        strongMaFail := true
+    strongArmed := false
+
+// ═══════════════════ 季線買入 ═══════════════════
+bool trendSignal = false   // 季線 Buy
+bool trendSkip   = false   // 連續季線 Buy 被略過
+bool trendFail   = false   // 除錯用：季線觀察失敗 / 取消
+
+// 觀察中：逐根累計，期滿判斷比例
+if watching
+    watchBars += 1
+    if close > maQ
+        aboveQCount += 1
+    if cancelBreak and belowMa                         // 跌回 240 以下 → 取消
+        watching  := false
+        trendFail := true
+    else if watchBars >= watchLen                      // 觀察期滿
+        if aboveQCount * ratioDen >= watchLen * ratioNum
+            trendSignal := true                        // 達到比例 → Buy
+        else
+            trendFail   := true
+        watching := false
+
+// 收盤由下往上站上 SMA 240 → 開始觀察（下一根起算）
+if useTrendBuy and crossAboveMa and not watching
+    watching    := true
+    watchBars   := 0
+    aboveQCount := 0
+
+// 上一次 Buy 也是季線 Buy → 本次略過，等下一個季線 Buy
+if trendSignal and noRepeatQ and lastBuyType == 2 and not (tradeSignal or reclaimSignal or pullSignal or strongSignal)
+    trendSignal := false
+    trendSkip   := true
+
+bool anyBuy = tradeSignal or reclaimSignal or trendSignal or pullSignal or strongSignal
+
+// 更新上一次 Buy 種類
+if trendSignal
+    lastBuyType := 2
+else if tradeSignal or reclaimSignal or pullSignal or strongSignal
+    lastBuyType := 1
+else if trendSkip
+    lastBuyType := 3                                   // 已略過一次，下一個季線 Buy 可買
+
+// 出現任何 Buy → Sell 連續計數重置
+if anyBuy
+    lastSellState := 0
+
+// ═══════════════════ 賣出訊號 ═══════════════════
+// 收盤連續在 SMA 下的根數；站回 SMA 上 → 反彈紀錄重置
+maBelowStreak := belowMa ? maBelowStreak + 1 : 0
+bool rbStart = false   // 除錯用：跌破後出現反彈
+if not belowMa
+    rbSeen := false
+else if not rbSeen and rsi >= rbHigh
+    rbSeen  := true
+    rbStart := true
+
+// 依賣出方式判斷條件（同一段跌破期間只用一次）
+bool sellCond = switch sellMode
+    SELL_ORIG => belowMa and rsi <= sellRsi
+    SELL_BRK  => maBelowStreak >= brkBars
+    SELL_RB   => belowMa and rbSeen and not rbStart and rsi < rbLow
+    => false
+sellCond := useMaSell and sellCond
+bool sellSignal = sellCond and not sellFired
+bool sellSkip   = false
+
+if sellSignal
+    sellFired := true                                  // 本段均線下期間已用掉
+    if noRepeatSell and lastSellState == 1             // 上個訊號也是 Sell → 略過
+        sellSignal    := false
+        sellSkip      := true
+        lastSellState := 2                             // 已略過一次，下一個 Sell 照常
+    else
+        lastSellState := 1
+
+// ═══════════════════ 快速出場（新增）═══════════════════
+bool inPos    = strategy.position_size > 0
+bool useQExit = fastMode == FAST_Q or fastMode == FAST_BOTH
+bool useTrail = fastMode == FAST_TRAIL or fastMode == FAST_BOTH
+
+var float peakHigh = na        // 持倉期間最高價（移動停損用）
+var bool  qArmed   = false     // 進場後曾收盤站上季線（避免在季線下進場後馬上被洗出）
+var int   qBelow   = 0         // 收盤連續在季線下的根數
+
+qBelow := not na(maQ) and close < maQ ? qBelow + 1 : 0
+if inPos
+    peakHigh := na(peakHigh) ? high : math.max(peakHigh, high)
+    if not na(maQ) and close > maQ
+        qArmed := true
+else
+    peakHigh := na
+    qArmed   := false
+
+bool  qExit     = useQExit and inPos and qArmed and qBelow >= qExitBars
+float trailStop = useTrail and inPos ? peakHigh * (1 - trailPct / 100) : na
+
+// ═══════════════════ 下單 ═══════════════════
+// 進場：收盤確認訊號，下一根開盤成交
+string buyComment = trendSignal ? "Buy 季線" : reclaimSignal ? "Buy 站回" : pullSignal ? "Buy 回檔" : strongSignal ? "Buy SRSI" : "Buy RSI"
+if anyBuy and not inPos
+    strategy.entry("Buy", strategy.long, comment = buyComment)
+
+// 收盤確認型出場（同一根只送一張平倉單）
+if inPos
+    if sellSignal
+        strategy.close("Buy", comment = "Sell")
+    else if qExit
+        strategy.close("Buy", comment = "跌破季線")
+    else if useRsiExit and rsiCrossDown
+        strategy.close("Buy", comment = "RSI 出場")
+
+// 觸價型出場：移動停損 / 停損 / 停利，合併成一張 exit 單（停損取較高者）
+float slPrice = useSL and inPos ? strategy.position_avg_price * (1 - slPct / 100) : na
+float tpPrice = useTP and inPos ? strategy.position_avg_price * (1 + tpPct / 100) : na
+float stopPx  = na(trailStop) ? slPrice : na(slPrice) ? trailStop : math.max(trailStop, slPrice)
+if inPos and (not na(stopPx) or not na(tpPrice))
+    strategy.exit("出場", "Buy", stop = stopPx, limit = tpPrice, comment_loss = "停損/移動停損", comment_profit = "停利")
+
+// ═══════════════════ 繪圖 ═══════════════════
+plot(showMa ? ma  : na, "SMA 240", color = color.new(color.orange, 0), linewidth = 2)
+plot(showQ  ? maQ : na, "季線",    color = color.new(color.blue,   0), linewidth = 1)
+plot(showTrail ? trailStop : na, "移動停損線", color = color.new(color.red, 30), linewidth = 1, style = plot.style_linebr)
+
+plotshape(tradeSignal, title = "Buy（RSI）", style = shape.labelup, location = location.belowbar,
+     color = color.new(color.green, 0), text = "Buy\nRSI", textcolor = color.white, size = size.small)
+plotshape(reclaimSignal, title = "Buy（站回）", style = shape.labelup, location = location.belowbar,
+     color = color.new(color.teal, 0), text = "Buy\n站回", textcolor = color.white, size = size.small)
+plotshape(trendSignal, title = "Buy（季線）", style = shape.labelup, location = location.belowbar,
+     color = color.new(color.blue, 0), text = "Buy\n季線", textcolor = color.white, size = size.small)
+plotshape(pullSignal, title = "Buy（回檔）", style = shape.labelup, location = location.belowbar,
+     color = color.new(color.purple, 0), text = "Buy\n回檔", textcolor = color.white, size = size.small)
+plotshape(strongSignal, title = "Buy（SRSI）", style = shape.labelup, location = location.belowbar,
+     color = color.new(#1B5E20, 0), text = "Buy\nSRSI", textcolor = color.white, size = size.small)
+plotshape(showExtra and skipSignal, title = "略過（每組第 2 個）", style = shape.labelup, location = location.belowbar,
+     color = color.new(color.gray, 30), text = "略過", textcolor = color.white, size = size.small)
+plotshape(showExtra and trendSkip, title = "略過（連續季線）", style = shape.labelup, location = location.belowbar,
+     color = color.new(color.gray, 30), text = "略過\n季線", textcolor = color.white, size = size.small)
+plotshape(sellSignal, title = "Sell", style = shape.labeldown, location = location.abovebar,
+     color = color.new(color.red, 0), text = "Sell", textcolor = color.white, size = size.small)
+plotshape(showExtra and sellSkip, title = "略過（連續 Sell）", style = shape.labeldown, location = location.abovebar,
+     color = color.new(color.gray, 30), text = "略過\nSell", textcolor = color.white, size = size.small)
+plotshape(qExit and not sellSignal, title = "跌破季線出場", style = shape.labeldown, location = location.abovebar,
+     color = color.new(color.maroon, 0), text = "出\n季線", textcolor = color.white, size = size.small)
+
+// 計數期間背景：綠 = RSI 在 50 以上，橘 = 暫時跌破（等待站回）
+bgcolor(showExtra and counting and rsi >  midLevel ? color.new(color.green,  90) : na, title = "計數中-站穩")
+bgcolor(showExtra and counting and rsi <= midLevel ? color.new(color.orange, 80) : na, title = "計數中-暫時跌破")
+// 季線觀察期間背景（淡藍）
+bgcolor(dbgOn and watching ? color.new(color.blue, 93) : na, title = "季線觀察中")
+
+// ── 除錯標記 ──
+bool firstTouch = rsi <= osLevel and not (rsi[1] <= osLevel)
+plotshape(dbgOn and firstTouch, title = "觸及超賣", style = shape.triangleup, location = location.belowbar,
+     color = color.new(color.blue, 0), text = "觸", textcolor = color.blue, size = size.tiny)
+plotshape(dbgOn and startSignal, title = "起算日", style = shape.circle, location = location.abovebar,
+     color = color.new(color.purple, 0), text = "起", textcolor = color.purple, size = size.tiny)
+plotshape(dbgOn and failSignal, title = "作廢", style = shape.xcross, location = location.abovebar,
+     color = color.new(color.red, 0), text = "作廢", textcolor = color.red, size = size.tiny)
+plotshape(dbgOn and trendFail, title = "季線觀察失敗", style = shape.xcross, location = location.abovebar,
+     color = color.new(color.navy, 0), text = "季✕", textcolor = color.navy, size = size.tiny)
+plotshape(dbgOn and pullStart, title = "強勢達標", style = shape.diamond, location = location.abovebar,
+     color = color.new(color.purple, 0), text = "強", textcolor = color.purple, size = size.tiny)
+plotshape(dbgOn and pullCancel, title = "回檔等待取消", style = shape.xcross, location = location.abovebar,
+     color = color.new(color.purple, 0), text = "回✕", textcolor = color.purple, size = size.tiny)
+plotshape(dbgOn and strongStart, title = "強勢 RSI 達標", style = shape.diamond, location = location.abovebar,
+     color = color.new(#1B5E20, 0), text = "強R", textcolor = #1B5E20, size = size.tiny)
+plotshape(dbgOn and strongMaFail, title = "SRSI 均線不符", style = shape.xcross, location = location.abovebar,
+     color = color.new(#1B5E20, 0), text = "SR✕", textcolor = #1B5E20, size = size.tiny)
+plotshape(dbgOn and rbStart and sellMode == SELL_RB, title = "跌破後反彈", style = shape.circle, location = location.abovebar,
+     color = color.new(color.red, 0), text = "彈", textcolor = color.red, size = size.tiny)
+
+// 計數中的 K 棒上方顯示第幾天
+if dbgOn and counting and barsAfter > 0
+    label.new(bar_index, high, str.tostring(barsAfter), yloc = yloc.abovebar,
+         style = label.style_none, textcolor = color.gray, size = size.small)
+
+// 資料視窗：滑鼠移到 K 棒上即可看到每根的判斷狀態
+plot(rsi,                    "RSI 值",                   display = display.data_window)
+plot(armed    ? 1 : 0,       "待命中",                   display = display.data_window)
+plot(counting ? 1 : 0,       "計數中",                   display = display.data_window)
+plot(barsAfter,              "經過天數",                 display = display.data_window)
+plot(belowStreak,            "連續跌破數",               display = display.data_window)
+plot(pairCount,              "均線下配對數",             display = display.data_window)
+plot(pendingReclaim ? 1 : 0, "等待站回中",               display = display.data_window)
+plot(watching ? 1 : 0,       "季線觀察中",               display = display.data_window)
+plot(watchBars,              "季線已觀察根數",           display = display.data_window)
+plot(aboveQCount,            "季線上根數",               display = display.data_window)
+plot(obStreak,               "連續強勢根數",             display = display.data_window)
+plot(pullArmed ? 1 : 0,      "等待回檔中",               display = display.data_window)
+plot(strongStreak,           "強勢RSI連續根數",          display = display.data_window)
+plot(strongArmed ? 1 : 0,    "等待回落50中",             display = display.data_window)
+plot(srsiMaOk ? 1 : 0,       "SRSI均線條件成立",         display = display.data_window)
+plot(lastBuyType,            "上次Buy(1RSI 2季 3季略)",  display = display.data_window)
+plot(lastSellState,          "Sell狀態(1已賣 2已略)",    display = display.data_window)
+plot(sellCond  ? 1 : 0,      "賣出條件成立",             display = display.data_window)
+plot(sellFired ? 1 : 0,      "本段已用 Sell",            display = display.data_window)
+plot(maBelowStreak,          "連續在SMA下根數",          display = display.data_window)
+plot(rbSeen ? 1 : 0,         "跌破後已反彈",             display = display.data_window)
+plot(qBelow,                 "連續在季線下根數",         display = display.data_window)
+plot(qArmed ? 1 : 0,         "季線出場已啟動",           display = display.data_window)
+
+// ═══════════════════ 警報 ═══════════════════
+alertcondition(anyBuy, title = "Buy（含站回 / 季線 / 回檔 / SRSI）",
+     message = "{{ticker}} 出現 Buy 訊號（RSI 站穩 / 略過後站回 / 季線 / 強勢回檔 / SRSI），收盤價 {{close}}")
+alertcondition(sellSignal, title = "SMA Sell",
+     message = "{{ticker}} 跌破 SMA 出現 Sell 訊號，收盤價 {{close}}")
+alertcondition(qExit, title = "跌破季線出場",
+     message = "{{ticker}} 持倉中連續收盤跌破季線，收盤價 {{close}}")

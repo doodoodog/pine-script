@@ -1,0 +1,78 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © max7708801314520tw
+
+//@version=6
+indicator("個股戰術策略：多頭排列跌破半年線 Rebalance", shorttitle = "Tactical Rebalance", overlay = true, max_labels_count = 500)
+
+// ============================================================================
+// 輸入參數
+// ============================================================================
+grpMA    = "半年線設定"
+src      = input.source(close, "價格來源", group = grpMA, tooltip = "判斷是否跌破半年線所用的價格，預設為收盤價")
+lenHalf  = input.int(120, "半年線長度", minval = 1, group = grpMA, tooltip = "日線約 120 根 K 棒 ≈ 半年")
+lenShort = input.int(20,  "短期均線長度（月線）", minval = 1, group = grpMA, tooltip = "多頭排列條件：SMA20 > SMA120")
+lenMid   = input.int(60,  "中期均線長度（季線）", minval = 1, group = grpMA, tooltip = "多頭排列條件：SMA60 > SMA120")
+lenLong  = input.int(240, "長期均線長度（年線）", minval = 1, group = grpMA, tooltip = "多頭排列條件：SMA120 > SMA240")
+
+grpDisp    = "顯示設定"
+showMA     = input.bool(true,  "顯示半年線",                 group = grpDisp)
+showLabel  = input.bool(true,  "多頭排列下跌破半年線時標示 Rebalance", group = grpDisp)
+showReclaim = input.bool(false, "站回半年線時標示",          group = grpDisp, tooltip = "收盤價由下往上突破半年線時，在 K 棒下方標示")
+showBg     = input.bool(false, "在半年線下方時著色背景",     group = grpDisp)
+showTable  = input.bool(true,  "右上角顯示目前狀態",       group = grpDisp)
+
+// ============================================================================
+// 計算（有狀態的 ta.* 函式一律在全域每根 K 棒計算）
+// ============================================================================
+smaHalf   = ta.sma(src, lenHalf)
+smaShort  = ta.sma(src, lenShort)
+smaMid    = ta.sma(src, lenMid)
+smaLong   = ta.sma(src, lenLong)
+ready     = not na(smaHalf) and not na(smaShort) and not na(smaMid) and not na(smaLong)
+belowHalf = ready and src < smaHalf
+
+// 多頭排列：SMA20 與 SMA60 皆 > SMA120，且 SMA120 > SMA240
+bullAlign = ready and smaShort > smaHalf and smaMid > smaHalf and smaHalf > smaLong
+
+// 跌破 / 站回半年線（以 K 棒收盤確認，不會重繪）
+crossDown = ta.crossunder(src, smaHalf)
+breakDown = crossDown and bullAlign   // 僅在多頭排列下才算有效的 Rebalance 訊號
+reclaim   = ta.crossover(src, smaHalf)
+
+// 記錄最近一次跌破半年線的 K 棒
+var int lastBreakBar = na
+if breakDown
+    lastBreakBar := bar_index
+
+// ============================================================================
+// 訊號標示
+// ============================================================================
+if showLabel and breakDown
+    tip = "多頭排列下跌破半年線 → Rebalance\n收盤：" + str.tostring(src, format.mintick) +
+         "\n半年線：" + str.tostring(smaHalf, format.mintick) +
+         "\n日期：" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone)
+    label.new(bar_index, high, "Rebalance", yloc = yloc.abovebar, style = label.style_label_down,
+         color = color.red, textcolor = color.white, size = size.normal, tooltip = tip)
+
+plotshape(showReclaim and reclaim, "站回半年線", shape.triangleup, location.belowbar, color.green, size = size.small)
+
+// ============================================================================
+// 繪圖
+// ============================================================================
+plot(showMA ? smaHalf : na, "半年線 SMA", color.white, 2)
+bgcolor(showBg and belowHalf ? color.new(color.red, 90) : na, title = "半年線下方背景")
+
+var table infoTbl = table.new(position.top_right, 2, 2, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    string stTxt = not ready ? "資料不足" : belowHalf ? "半年線下方" : "半年線上方"
+    color  stBg  = not ready ? color.gray : belowHalf ? color.red : color.green
+    table.cell(infoTbl, 0, 0, "目前狀態", text_color = color.white)
+    table.cell(infoTbl, 1, 0, stTxt, text_color = color.white, bgcolor = stBg)
+    table.cell(infoTbl, 0, 1, "距上次 Rebalance", text_color = color.white)
+    table.cell(infoTbl, 1, 1, na(lastBreakBar) ? "-" : str.tostring(bar_index - lastBreakBar) + " 根 K 棒", text_color = color.white)
+
+// ============================================================================
+// 警報
+// ============================================================================
+alertcondition(breakDown, "多頭排列跌破半年線 Rebalance", "{{ticker}} 多頭排列下收盤跌破半年線，執行 Rebalance")
+alertcondition(reclaim,   "站回半年線",           "{{ticker}} 收盤站回半年線")
